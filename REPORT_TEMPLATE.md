@@ -1,37 +1,47 @@
-# Assignment 3 Report
-## Zero-Knowledge Proofs & Oblivious Transfer in Federated Learning
+# Assignment 2 Report
 
-### 1. Introduction
-Federated Learning enables multiple clients to train a shared model while retaining their local training examples. This project adds a Schnorr-style proof check and an Oblivious Transfer demonstration to a FedAvg workflow. The experiment compares Plain FedAvg, FedAvg + ZKP, and FedAvg + ZKP + OT.
+## 1. Introduction
+This project investigates privacy-preserving federated learning for ECG arrhythmia/heartbeat classification. Rather than training a single model directly on pooled ECG examples, simulated clients perform local training and a server aggregates model parameters.
 
-### 2. Dataset and model
-The project uses the public scikit-learn Digits dataset: 8×8 grayscale images represented as 64 numerical features, with ten target classes. Features are scaled to [0,1]. A small MLP is trained on simulated client shards. The data is split into stratified train/test subsets; the test set is held out from client training.
+## 2. Dataset
+- Dataset: ECG5000 (UCR Time Series Classification Archive)
+- Task: five-class heartbeat classification
+- Input: fixed-length ECG time-series beat
+- Preprocessing: remove non-finite samples and normalize each beat using its mean and standard deviation
+- Split: stratified 80% training and 20% held-out test set
 
-### 3. Federated workflow
-Five simulated clients train locally and return model parameter deltas. The server averages accepted updates weighted by local sample count. Plain FedAvg accepts all updates. The ZKP variants verify proof validity and apply an update-norm policy before aggregation. A deliberately oversized update is inserted in the first round to test rejection.
+## 3. Federated setup
+Five clients are simulated. IID clients receive approximately balanced class proportions. Non-IID clients are generated using a Dirichlet distribution with alpha 0.3, creating label-distribution skew. Each client reserves 15% of its local shard for validation. The held-out global test set is never used for local updates.
 
-### 4. Zero-Knowledge Proof
-A Schnorr Sigma protocol demonstrates proof of knowledge of a secret exponent corresponding to a public group element. The transcript challenge is bound to the SHA-256 digest of the client update. The implementation tests normal proof acceptance and forged proof rejection.
+## 4. Model and algorithm
+A lightweight 1D-CNN with convolution, batch normalization, ReLU, pooling, and a dense output layer is used. FedAvg aggregates client parameters weighted by the number of local training examples. The default experiment uses 20 communication rounds, two local epochs per round, and full client participation.
 
-**Security qualification:** this proof does not prove the update's L2 norm is within a bound. The server separately checks the norm in clear. A sound zero-knowledge range/norm proof would require a commitment scheme and appropriate proof system. Toy group parameters are used for education only.
+## 5. Experimental comparisons
+1. FedAvg with IID client partitions
+2. FedAvg with Non-IID client partitions
+3. Centralized 1D-CNN trained on the pooled training partition as a reference
 
-### 5. Oblivious Transfer
-The OT module demonstrates 1-out-of-N selection among server-provided items using a simplified RSA-inspired construction. The receiver retrieves the selected item, while the choice is not passed as a sender API argument. The experiment logs execution time and estimated communication size. This implementation is not production-grade cryptography.
+## 6. Evaluation
+Report Accuracy, Macro and Weighted Precision, Recall and F1, multiclass ROC-AUC (one-vs-rest), Macro PR-AUC, per-class scores, confusion matrix, and metric trends over communication rounds.
 
-### 6. Results
-Run `python main.py` and copy actual measurements from `results/comparison.csv`.
+## 7. Results
+**Complete this section after running `python main.py`.** Copy the real values from `results/comparison.csv`. Do not invent results.
 
-| Method | Accuracy | Macro Precision | Weighted Precision | Macro Recall | Weighted Recall | Macro F1 | Weighted F1 | Proof Gen. (s) | Verify (s) | OT (s) | Rejection Rate |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Plain FedAvg | | | | | | | | N/A | N/A | N/A | |
-| FedAvg + ZKP | | | | | | | | | | N/A | |
-| FedAvg + ZKP + OT | | | | | | | | | | | |
+| Model | Accuracy | Macro Precision | Weighted Precision | Macro Recall | Weighted Recall | Macro F1 | Weighted F1 | ROC-AUC | PR-AUC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| FedAvg IID | | | | | | | | | |
+| FedAvg Non-IID | | | | | | | | | |
+| Centralized | | | | | | | | | |
 
-### 7. Discussion
-Discuss measured accuracy and Macro F1, the effect of proof checks and OT overhead, whether the malicious update was rejected, and how the learning curves change by round. Use the class reports and confusion matrices to identify error patterns.
+Discuss:
+- Which approach achieved the highest test Accuracy and Macro F1?
+- What difference did Non-IID client skew make?
+- Which classes had the lowest recall/F1, and why might class imbalance matter?
+- Did performance stabilize over communication rounds? Refer to `learning_curves.png`.
+- What does the confusion matrix reveal about errors between classes?
 
-### 8. Limitations
-The project is a single-process simulation with public non-healthcare data. The Schnorr proof is not a proof of norm validity; norm screening is performed by the server. The OT construction and group parameters are educational only. Secure aggregation, differential privacy, real client communication, and formal malicious-party security are not implemented.
+## 8. Privacy and limitations
+Raw samples are not passed to the aggregator during federated rounds; client updates are represented by model weights. However, this is a simulation with public data loaded in one process, not a real multi-hospital deployment. Model updates may themselves leak information. The project does not implement secure aggregation, differential privacy, encrypted communication, or patient-level partitioning. ECG5000 is a benchmark and may not represent the full diversity of clinical ECG recordings.
 
-### 9. Conclusion
-Conclude using actual experimental results. Explain the trade-off between classification performance, proof verification cost, OT overhead, and update rejection. Do not report invented results.
+## 9. Conclusion
+Summarize the measured results and whether federated training offers a practical trade-off between classification quality and decentralized data handling. Base the conclusion on actual experiment outputs.

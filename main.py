@@ -1,220 +1,184 @@
 """
-Assignment 3 — Privacy-preserving Federated Learning with ZKP and OT
-Reproducible educational prototype. Dataset: sklearn Digits (10-class, 64 features).
+Assignment 2: Privacy-Preserving Federated Learning for ECG Arrhythmia Classification
+Dataset: ECG5000 (UCR time-series archive)
+Experiments: FedAvg IID, FedAvg Non-IID (Dirichlet label skew), centralized reference.
 """
-import os, time, copy, hashlib, secrets, random
-from math import gcd
+import argparse, copy, io, os, random, urllib.request, zipfile
+from collections import Counter
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
-from sklearn.datasets import load_digits
+from torch.utils.data import TensorDataset, DataLoader
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+from sklearn.preprocessing import StandardScaler, label_binarize
+from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_score,
+    confusion_matrix, classification_report, roc_auc_score, average_precision_score)
 
-SEED=2026
-# Pedagogical finite group only. Do not use these toy parameters in production.
-P=2**127-1
-Q=P-1
-G=3
+URL = "https://www.timeseriesclassification.com/Downloads/ECG5000.zip"
+SEED = 42
 
-def seed_all(seed=SEED):
+def seed_everything(seed=SEED):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
 
-def sha_int(*values,mod=Q):
-    payload="|".join(str(v) for v in values).encode()
-    return int.from_bytes(hashlib.sha256(payload).digest(),"big")%mod
+def load_ecg5000(data_dir):
+    """Download and load the official UCR ECG5000 train/test TSV files."""
+    os.makedirs(data_dir, exist_ok=True)
+    archive=os.path.join(data_dir,"ECG5000.zip")
+    if not os.path.exists(archive):
+        print("Downloading ECG5000 dataset...")
+        urllib.request.urlretrieve(URL,archive)
+    with zipfile.ZipFile(archive) as z:
+        names=z.namelist()
+        train_name=next(n for n in names if n.lower().endswith("ecg5000_train.tsv"))
+        test_name=next(n for n in names if n.lower().endswith("ecg5000_test.tsv"))
+        train=pd.read_csv(z.open(train_name),sep=r"\s+",header=None)
+        test=pd.read_csv(z.open(test_name),sep=r"\s+",header=None)
+    df=pd.concat([train,test],ignore_index=True)
+    y=df.iloc[:,0].astype(int).to_numpy()
+    X=df.iloc[:,1:].astype(float).to_numpy()
+    # UCR samples are fixed-length; reject non-finite rows and standardize each beat.
+    good=np.isfinite(X).all(axis=1)
+    X,y=X[good],y[good]
+    X=(X-X.mean(axis=1,keepdims=True))/(X.std(axis=1,keepdims=True)+1e-8)
+    return X.astype(np.float32),y
 
-# ---- Schnorr proof bound to the update commitment ----
-def update_commitment(delta):
-    """Deterministic integrity digest of flattened update (not hiding)."""
-    h=hashlib.sha256()
-    for k in sorted(delta):
-        h.update(k.encode()); h.update(delta[k].detach().cpu().numpy().tobytes())
-    return h.hexdigest()
-
-def schnorr_prove(secret, context):
-    """Proof of knowledge of x where public key y=g^x; context binds transcript to update digest."""
-    y=pow(G,secret,P); r=secrets.randbelow(Q-1)+1; t=pow(G,r,P)
-    c=sha_int(G,y,t,context)
-    s=(r+c*secret)%Q
-    return y,(t,s)
-
-def schnorr_verify(y,proof,context):
-    t,s=proof; c=sha_int(G,y,t,context)
-    return pow(G,s,P)==(t*pow(y,c,P))%P
-
-def zkp_roundtrip(delta,client_secret):
-    digest=update_commitment(delta)
-    start=time.perf_counter()
-    y,proof=schnorr_prove(client_secret,digest)
-    prove_t=time.perf_counter()-start
-    start=time.perf_counter()
-    valid=schnorr_verify(y,proof,digest)
-    verify_t=time.perf_counter()-start
-    # Tamper proof to ensure rejection in test path.
-    forged=(proof[0],(proof[1]+1)%Q)
-    forged_rejected=not schnorr_verify(y,forged,digest)
-    return valid,forged_rejected,prove_t,verify_t,digest
-
-# ---- 1-out-of-N RSA OT (textbook teaching construction) ----
-# Receiver sends v = k^e + x_choice (mod N). Sender returns
-# c_i = m_i XOR H((v-x_i)^d). Receiver can recover only selected key k.
-# Small RSA primes are generated for clarity; production needs vetted OT.
-def egcd(a,b):
-    if b==0:return a,1,0
-    g,x,y=egcd(b,a%b);return g,y,x-(a//b)*y
-def invmod(a,m):
-    g,x,_=egcd(a,m)
-    if g!=1: raise ValueError("inverse unavailable")
-    return x%m
-def is_prime(n):
-    if n<2:return False
-    for d in range(2,int(n**.5)+1):
-        if n%d==0:return False
-    return True
-def prime_near(start):
-    n=start
-    while not is_prime(n): n+=1
-    return n
-def make_rsa():
-    p=prime_near(10007); q=prime_near(11003)
-    N=p*q; phi=(p-1)*(q-1); e=65537
-    if gcd(e,phi)!=1:e=17
-    return N,e,invmod(e,phi)
-def key_mask(k,idx):
-    return hashlib.sha256(f"{k}:{idx}:OT-demo".encode()).digest()
-def xor_bytes(a,b): return bytes(x^y for x,y in zip(a,b))
-def rsa_1ofn_ot(messages,choice):
-    """Receiver learns selected byte-string; sender interface gets no choice variable."""
-    if not messages or not 0<=choice<len(messages): raise ValueError("bad OT choice")
-    N,e,d=make_rsa(); n=len(messages)
-    # Receiver locally picks a random secret k and forms blinded request.
-    k=secrets.randbelow(N-2)+2
-    xs=[i+1 for i in range(n)]
-    v=(pow(k,e,N)+xs[choice])%N
-    # Sender sees N,e,v and all x_i, but not choice or k.
-    encrypted=[]
-    for i,msg in enumerate(messages):
-        key=pow((v-xs[i])%N,d,N)
-        mask=key_mask(key,i)
-        encrypted.append(xor_bytes(msg,mask[:len(msg)]))
-    # Receiver unblinds only chosen key.
-    chosen_key=(pow((v-xs[choice])%N,d,N)) # illustrative receiver-side recovery
-    recovered=xor_bytes(encrypted[choice],key_mask(chosen_key,choice)[:len(messages[choice])])
-    return recovered,{"n_items":n,"request_bytes":len(str(v)),"ciphertext_bytes":sum(map(len,encrypted)),
-                      "receiver_choice_not_passed_to_sender":True,"selected_item_only_returned":True}
-
-# ---- FL model and weighted FedAvg ----
-class MLP(nn.Module):
-    def __init__(self):
+class ECGCNN(nn.Module):
+    def __init__(self,n_classes):
         super().__init__()
-        self.net=nn.Sequential(nn.Linear(64,64),nn.ReLU(),nn.Dropout(.1),nn.Linear(64,10))
-    def forward(self,x):return self.net(x)
+        self.features=nn.Sequential(
+            nn.Conv1d(1,16, kernel_size=7,padding=3),nn.BatchNorm1d(16),nn.ReLU(),
+            nn.MaxPool1d(2),
+            nn.Conv1d(16,32,kernel_size=5,padding=2),nn.BatchNorm1d(32),nn.ReLU(),
+            nn.MaxPool1d(2),
+            nn.Conv1d(32,64,kernel_size=3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1))
+        self.classifier=nn.Sequential(nn.Flatten(),nn.Dropout(.2),nn.Linear(64,n_classes))
+    def forward(self,x): return self.classifier(self.features(x))
 
-def local_train(global_state,X,y,epochs=1):
-    model=MLP();model.load_state_dict(global_state)
-    loader=DataLoader(TensorDataset(torch.tensor(X,dtype=torch.float32),torch.tensor(y,dtype=torch.long)),
-                      batch_size=32,shuffle=True)
-    opt=torch.optim.Adam(model.parameters(),lr=.004);loss=nn.CrossEntropyLoss()
-    model.train()
+def make_clients(y, n_clients, mode, alpha=.5, seed=SEED):
+    """Return client index shards; IID is stratified, Non-IID uses Dirichlet label skew."""
+    rng=np.random.default_rng(seed)
+    indices=np.arange(len(y)); shards=[[] for _ in range(n_clients)]
+    if mode=="iid":
+        # Shuffle each class and distribute evenly to preserve approximate class balance.
+        for cls in np.unique(y):
+            ids=indices[y==cls]; rng.shuffle(ids)
+            for j,part in enumerate(np.array_split(ids,n_clients)): shards[j].extend(part.tolist())
+    else:
+        # Dirichlet allocation independently per class; retry to avoid empty clients.
+        for _ in range(100):
+            shards=[[] for _ in range(n_clients)]
+            for cls in np.unique(y):
+                ids=indices[y==cls]; rng.shuffle(ids)
+                proportions=rng.dirichlet(np.repeat(alpha,n_clients))
+                cuts=(np.cumsum(proportions)*len(ids)).astype(int)[:-1]
+                for j,part in enumerate(np.split(ids,cuts)): shards[j].extend(part.tolist())
+            if min(map(len,shards))>5: break
+    return [np.asarray(s,dtype=int) for s in shards if len(s)>0]
+
+def local_train(model, X, y, idx, epochs, batch_size, lr, device):
+    # A client receives its own shard only; the central raw-data collection is not used in aggregation.
+    tr,va=train_test_split(idx,test_size=.15,random_state=SEED,stratify=y[idx] if len(np.unique(y[idx]))>1 else None)
+    loader=DataLoader(TensorDataset(torch.tensor(X[tr,None]),torch.tensor(y[tr])),
+                      batch_size=batch_size,shuffle=True)
+    model.train(); opt=torch.optim.Adam(model.parameters(),lr=lr); loss_fn=nn.CrossEntropyLoss()
     for _ in range(epochs):
         for xb,yb in loader:
-            opt.zero_grad();loss(model(xb),yb).backward();opt.step()
-    return {k:model.state_dict()[k]-global_state[k] for k in global_state},len(X)
+            xb,yb=xb.to(device),yb.to(device); opt.zero_grad()
+            loss=loss_fn(model(xb),yb); loss.backward(); opt.step()
+    return copy.deepcopy(model.state_dict()),len(tr)
 
-def norm(delta):
-    return float(torch.sqrt(sum((v*v).sum() for v in delta.values())))
-def avg_delta(deltas,counts):
-    total=sum(counts)
-    return {k:sum(d[k]*n for d,n in zip(deltas,counts))/total for k in deltas[0]}
-def evaluate(model,X,y):
+def fedavg(states,counts):
+    total=sum(counts); result={}
+    for key in states[0]:
+        if states[0][key].is_floating_point():
+            result[key]=sum(s[key]*n for s,n in zip(states,counts))/total
+        else: result[key]=states[0][key].clone()
+    return result
+
+def evaluate(model,X,y,device,classes):
     model.eval()
-    with torch.no_grad(): pred=model(torch.tensor(X,dtype=torch.float32)).argmax(1).numpy()
-    return {"accuracy":accuracy_score(y,pred),
-        "precision_macro":precision_score(y,pred,average="macro",zero_division=0),
-        "precision_weighted":precision_score(y,pred,average="weighted",zero_division=0),
-        "recall_macro":recall_score(y,pred,average="macro",zero_division=0),
-        "recall_weighted":recall_score(y,pred,average="weighted",zero_division=0),
-        "f1_macro":f1_score(y,pred,average="macro",zero_division=0),
-        "f1_weighted":f1_score(y,pred,average="weighted",zero_division=0)},pred
+    with torch.no_grad():
+        logits=model(torch.tensor(X[:,None]).to(device)).cpu().numpy()
+    pred=logits.argmax(axis=1); probs=torch.softmax(torch.tensor(logits),dim=1).numpy()
+    result={"accuracy":accuracy_score(y,pred),
+      "precision_macro":precision_score(y,pred,average="macro",zero_division=0),
+      "precision_weighted":precision_score(y,pred,average="weighted",zero_division=0),
+      "recall_macro":recall_score(y,pred,average="macro",zero_division=0),
+      "recall_weighted":recall_score(y,pred,average="weighted",zero_division=0),
+      "f1_macro":f1_score(y,pred,average="macro",zero_division=0),
+      "f1_weighted":f1_score(y,pred,average="weighted",zero_division=0)}
+    try:
+        result["roc_auc_ovr_macro"]=roc_auc_score(y,probs,labels=np.arange(len(classes)),multi_class="ovr",average="macro")
+        result["pr_auc_macro"]=average_precision_score(label_binarize(y,classes=np.arange(len(classes))),probs,average="macro")
+    except ValueError: result["roc_auc_ovr_macro"]=result["pr_auc_macro"]=float("nan")
+    return result,pred,probs
 
-def partition_clients(y,n_clients=5,non_iid=False,alpha=.35):
-    rng=np.random.default_rng(SEED); clients=[[] for _ in range(n_clients)]
-    for cls in np.unique(y):
-        ids=np.where(y==cls)[0];rng.shuffle(ids)
-        if non_iid:
-            proportions=rng.dirichlet(np.repeat(alpha,n_clients))
-            cuts=(np.cumsum(proportions)*len(ids)).astype(int)[:-1]
-            parts=np.split(ids,cuts)
-        else: parts=np.array_split(ids,n_clients)
-        for j,part in enumerate(parts):clients[j].extend(part.tolist())
-    return [np.array(sorted(c),dtype=int) for c in clients if len(c)]
+def run_federated(Xtr,ytr,Xte,yte,classes,mode,args,device):
+    shards=make_clients(ytr,args.clients,mode,args.alpha)
+    global_model=ECGCNN(len(classes)).to(device); history=[]; state=global_model.state_dict()
+    for rnd in range(1,args.rounds+1):
+        selected=np.random.choice(len(shards),max(1,int(args.fraction*len(shards))),replace=False)
+        states,counts=[],[]
+        for cid in selected:
+            client=ECGCNN(len(classes)).to(device); client.load_state_dict(state)
+            s,n=local_train(client,Xtr,ytr,shards[cid],args.local_epochs,args.batch_size,args.lr,device)
+            states.append(s);counts.append(n)
+        state=fedavg(states,counts); global_model.load_state_dict(state)
+        metrics,_,_=evaluate(global_model,Xte,yte,device,classes)
+        history.append({"round":rnd,**metrics})
+        print(f"{mode.upper()} round {rnd:02d}: accuracy={metrics['accuracy']:.4f}, macro-F1={metrics['f1_macro']:.4f}")
+    return global_model,pd.DataFrame(history),shards
 
-def run_fl(Xtr,ytr,Xte,yte,mode,rounds=8,n_clients=5,norm_bound=8.0):
-    model=MLP();state=copy.deepcopy(model.state_dict())
-    clients=partition_clients(ytr,n_clients,non_iid=(mode!="plain"))
-    histories=[];prove_times=[];verify_times=[];ot_times=[]
-    attempts=accepted=rejected=0;forged_rejects=0;ot_bytes=0
-    for rnd in range(rounds):
-        ds=[];counts=[]
-        for cid,idx in enumerate(clients):
-            delta,count=local_train(state,Xtr[idx],ytr[idx],epochs=1)
-            attempts+=1
-            # Inject one oversized malicious update in first round, first client.
-            if rnd==0 and cid==0:
-                delta={k:v*100 for k,v in delta.items()}
-            if mode in ("zkp","zkp_ot"):
-                ok,forged_rejected,pt,vt,digest=zkp_roundtrip(delta,client_secret=1000+cid)
-                prove_times.append(pt);verify_times.append(vt);forged_rejects+=int(forged_rejected)
-            else:ok=True
-            # Explicit server-side update norm policy. This is NOT a ZK norm proof.
-            valid=ok and norm(delta)<=norm_bound
-            if valid:ds.append(delta);counts.append(count);accepted+=1
-            else:rejected+=1
-        if mode=="zkp_ot":
-            start=time.perf_counter()
-            items=[b"aggregation-mask-A",b"aggregation-mask-B",b"aggregation-mask-C"]
-            chosen=(rnd+1)%len(items)
-            recovered,meta=rsa_1ofn_ot(items,chosen)
-            assert recovered==items[chosen]
-            ot_times.append(time.perf_counter()-start);ot_bytes+=meta["request_bytes"]+meta["ciphertext_bytes"]
-        if ds:
-            state={k:state[k]+v for k,v in avg_delta(ds,counts).items()}
-        model.load_state_dict(state)
-        m,_=evaluate(model,Xte,yte);histories.append({"round":rnd+1,**m})
-    final,pred=evaluate(model,Xte,yte)
-    final.update({"proof_generation_sec_mean":np.mean(prove_times) if prove_times else 0,
-        "proof_verification_sec_mean":np.mean(verify_times) if verify_times else 0,
-        "ot_sec_mean":np.mean(ot_times) if ot_times else 0,
-        "ot_estimated_bytes":ot_bytes,"updates_attempted":attempts,"updates_accepted":accepted,
-        "updates_rejected":rejected,"invalid_update_rejection_rate":rejected/attempts,
-        "forged_proof_rejection_tests":forged_rejects})
-    return final,pd.DataFrame(histories),model,pred
+def run_centralized(Xtr,ytr,Xte,yte,classes,args,device):
+    model=ECGCNN(len(classes)).to(device)
+    loader=DataLoader(TensorDataset(torch.tensor(Xtr[:,None]),torch.tensor(ytr)),
+                      batch_size=args.batch_size,shuffle=True)
+    opt=torch.optim.Adam(model.parameters(),lr=args.lr); loss_fn=nn.CrossEntropyLoss()
+    # Match approximate total local training exposure: rounds x local epochs.
+    for epoch in range(args.rounds*args.local_epochs):
+        model.train()
+        for xb,yb in loader:
+            xb,yb=xb.to(device),yb.to(device);opt.zero_grad()
+            loss=loss_fn(model(xb),yb);loss.backward();opt.step()
+    metrics,pred,probs=evaluate(model,Xte,yte,device,classes)
+    return model,metrics,pred,probs
 
 def main():
-    seed_all();os.makedirs("results",exist_ok=True)
-    ds=load_digits();X=ds.data.astype(np.float32)/16.;y=ds.target.astype(int)
-    Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.25,random_state=SEED,stratify=y)
-    rows={};histories={}
-    for mode,label in [("plain","Plain FedAvg"),("zkp","FedAvg + ZKP"),("zkp_ot","FedAvg + ZKP + OT")]:
-        print("Experiment:",label)
-        m,h,model,pred=run_fl(Xtr,ytr,Xte,yte,mode)
-        rows[label]=m;histories[label]=h
-        np.save(f"results/confusion_{mode}.npy",confusion_matrix(yte,pred))
-        with open(f"results/class_report_{mode}.txt","w") as f:
-            f.write(classification_report(yte,pred,zero_division=0))
-        h.to_csv(f"results/round_metrics_{mode}.csv",index=False)
-    table=pd.DataFrame(rows).T;table.to_csv("results/comparison.csv")
-    plt.figure(figsize=(9,5))
-    for label,h in histories.items():
-        plt.plot(h["round"],h["accuracy"],marker="o",label=label)
-    plt.xlabel("Communication round");plt.ylabel("Test accuracy");plt.title("FedAvg comparison");plt.legend();plt.tight_layout()
-    plt.savefig("results/accuracy_rounds.png",dpi=160)
-    table[["accuracy","f1_macro","f1_weighted"]].plot(kind="bar",ylim=(0,1),figsize=(9,5))
-    plt.ylabel("Score");plt.title("Final classification performance");plt.tight_layout()
-    plt.savefig("results/performance_comparison.png",dpi=160)
-    print("\nFinal metrics (full table saved to results/comparison.csv):\n",table.round(4))
-if __name__=="__main__":main()
+    p=argparse.ArgumentParser()
+    p.add_argument("--data-dir",default="data");p.add_argument("--output-dir",default="results")
+    p.add_argument("--clients",type=int,default=5);p.add_argument("--rounds",type=int,default=20)
+    p.add_argument("--local-epochs",type=int,default=2);p.add_argument("--fraction",type=float,default=1.0)
+    p.add_argument("--alpha",type=float,default=.3);p.add_argument("--batch-size",type=int,default=64)
+    p.add_argument("--lr",type=float,default=.001);p.add_argument("--seed",type=int,default=SEED)
+    args=p.parse_args();seed_everything(args.seed);os.makedirs(args.output_dir,exist_ok=True)
+    device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    X,y=load_ecg5000(args.data_dir);classes=np.unique(y)
+    Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.2,random_state=args.seed,stratify=y)
+    # Hold out test data before client allocation; client validation is created inside local training.
+    print(f"Dataset: {X.shape}, classes={classes}, device={device}")
+    results={}
+    for mode in ["iid","noniid"]:
+        model,hist,shards=run_federated(Xtr,ytr,Xte,yte,classes,mode,args,device)
+        hist.to_csv(os.path.join(args.output_dir,f"fedavg_{mode}_round_metrics.csv"),index=False)
+        metrics,pred,probs=evaluate(model,Xte,yte,device,classes);results[f"FedAvg {mode.upper()}"]=metrics
+        np.save(os.path.join(args.output_dir,f"confusion_{mode}.npy"),confusion_matrix(yte,pred,labels=classes))
+        with open(os.path.join(args.output_dir,f"report_{mode}.txt"),"w") as f:
+            f.write(classification_report(yte,pred,labels=classes,zero_division=0))
+    _,metrics,pred,probs=run_centralized(Xtr,ytr,Xte,yte,classes,args,device)
+    results["Centralized"]=metrics
+    pd.DataFrame(results).T.to_csv(os.path.join(args.output_dir,"comparison.csv"))
+    # Learning curves
+    plt.figure()
+    for mode in ["iid","noniid"]:
+        h=pd.read_csv(os.path.join(args.output_dir,f"fedavg_{mode}_round_metrics.csv"))
+        plt.plot(h["round"],h["accuracy"],label=f"FedAvg {mode.upper()} accuracy")
+        plt.plot(h["round"],h["f1_macro"],linestyle="--",label=f"FedAvg {mode.upper()} Macro F1")
+    plt.xlabel("Communication round");plt.ylabel("Test score");plt.title("Federated learning dynamics")
+    plt.legend();plt.tight_layout();plt.savefig(os.path.join(args.output_dir,"learning_curves.png"),dpi=160)
+    print("\nFinal comparison:\n",pd.DataFrame(results).T.round(4))
+    print(f"\nSaved outputs in: {args.output_dir}")
+if __name__=="__main__": main()
